@@ -70,7 +70,11 @@ BYTES_PER_SEC    = SAMPLE_RATE * BYTES_PER_FRAME        # 176400
 PREROLL_MS           = env_int("RTRELAY_PREROLL_MS", 500, 0, 10000)
 GAP_SILENCE_AFTER_MS = env_int("RTRELAY_GAP_SILENCE_AFTER_MS", max(100, PREROLL_MS * 6 // 10), 50, 10000)
 
-MAX_BUFFER_MS    = 2000         # local buffer cap (only reached if LMS stops reading)
+# Local buffer cap, only reached while LMS does not read. When LMS resumes, this
+# backlog refills the players' cushion; anything older would only add latency.
+# The extra 500 ms keep normal back-pressure from LMS clear of the cap.
+MAX_BUFFER_MS    = max(PREROLL_MS + 500, 1000)
+DROP_LOG_QUIET_S = 1.0          # a drop episode ends after this long without drops
 MAX_BUFFER       = BYTES_PER_SEC * MAX_BUFFER_MS // 1000
 MAX_TAKE_FRAMES  = SAMPLE_RATE // 10                    # process at most 100 ms per write
 READ_SIZE        = 65536
@@ -133,12 +137,15 @@ eof  = threading.Event()
 shared = {
     "first_data_time" : None,   # monotonic time the first input block arrived
     "reanchor"        : False,  # set after drops: reset the drift reference
+    "drop_start"      : None,   # monotonic time the current drop episode began
+    "drop_bytes"      : 0,      # bytes discarded in the current episode
+    "drop_last"       : 0.0,    # monotonic time of the latest drop
 }
 
 stats = {
     "bytes_sent"       : 0,
-    "total_dropped_ms" : 0,
-    "drop_events"      : 0,
+    "dropped_bytes"    : 0,
+    "drop_events"      : 0,      # episodes in which LMS stopped reading
     "total_stalls"     : 0,
     "total_silence_ms" : 0,
     "gap_events"       : 0,      # input gaps >= GAP_LOG_MS
@@ -208,14 +215,25 @@ def drain_input():
             if len(buf) > MAX_BUFFER:
                 trim  = len(buf) - MAX_BUFFER
                 trim += (-trim) % BYTES_PER_FRAME            # keep frame alignment
-                dropped = trim * 1000 // BYTES_PER_SEC
                 del buf[:trim]
-                stats["total_dropped_ms"] += dropped
-                stats["drop_events"]      += 1
-                shared["reanchor"]         = True
-                log.warning(f"DROP  LMS not reading, buffer was {buf_ms}ms → dropped {dropped}ms "
-                            f"(total: {stats['drop_events']} events, "
-                            f"{stats['total_dropped_ms']}ms)")
+                stats["dropped_bytes"] += trim
+                shared["reanchor"]      = True
+                # One message per episode — parec delivers in tiny pieces, logging
+                # each trim would flood the log while LMS hangs.
+                if shared["drop_start"] is None:
+                    shared["drop_start"] = now
+                    shared["drop_bytes"] = 0
+                    stats["drop_events"] += 1
+                    log.warning(f"DROP  LMS not reading, local buffer full ({MAX_BUFFER_MS}ms) "
+                                f"→ discarding oldest audio until it reads again")
+                shared["drop_bytes"] += trim
+                shared["drop_last"]   = now
+            elif shared["drop_start"] is not None and now - shared["drop_last"] >= DROP_LOG_QUIET_S:
+                log.warning(f"DROP  ended after {shared['drop_last'] - shared['drop_start']:.1f}s, "
+                            f"discarded {shared['drop_bytes'] * 1000 // BYTES_PER_SEC}ms "
+                            f"(episodes: {stats['drop_events']}, "
+                            f"total: {stats['dropped_bytes'] * 1000 // BYTES_PER_SEC}ms)")
+                shared["drop_start"] = None
             cond.notify()
 
 
@@ -261,7 +279,7 @@ err_s           = 0.0
 
 log.info(f"rtrelay started  PREROLL={PREROLL_MS}ms  GAP_SILENCE_AFTER={GAP_SILENCE_AFTER_MS}ms  "
          f"MAX_RATE=±{MAX_RATE_ADJUST*1e6:.0f}ppm  learned_drift={i_term*1e6:+.0f}ppm  "
-         f"log={LOG_FILE}  state={STATE_FILE}")
+         f"MAX_BUFFER={MAX_BUFFER_MS}ms  log={LOG_FILE}  state={STATE_FILE}")
 
 try:
     write_silence(SAMPLE_RATE * PREROLL_MS // 1000)
@@ -289,7 +307,8 @@ try:
         err_s = (produced_frames + buf_frames) / SAMPLE_RATE - (now - anchor) - offset_s
         if reanchor:
             offset_s += err_s
-            log.info(f"REANCHOR drift reference reset by {err_s*1000:+.0f}ms")
+            if abs(err_s) >= 0.1:
+                log.info(f"REANCHOR drift reference reset by {err_s*1000:+.0f}ms")
             err_s = 0.0
 
         if data:
@@ -347,7 +366,7 @@ try:
                      f"local_buf={buf_frames*1000//SAMPLE_RATE}ms  peak_buf={peak_buf}ms  "
                      f"gaps={stats['gap_events']}  silence={stats['total_silence_ms']}ms  "
                      f"stalls={stats['total_stalls']}  "
-                     f"drops={stats['drop_events']} ({stats['total_dropped_ms']}ms)  "
+                     f"drops={stats['drop_events']} ({stats['dropped_bytes'] * 1000 // BYTES_PER_SEC}ms)  "
                      f"sent={stats['bytes_sent']/BYTES_PER_SEC:.1f}s{gap_status}")
             rate_sum    = 0.0
             rate_frames = 0
@@ -363,5 +382,5 @@ except (BrokenPipeError, KeyboardInterrupt):
 if time.monotonic() - start_time >= STATE_MIN_RUN_S:
     save_drift_rate(i_term)
 log.info(f"rtrelay stopped  learned_drift={i_term*1e6:+.0f}ppm  stalls={stats['total_stalls']}  "
-         f"drops={stats['drop_events']} ({stats['total_dropped_ms']}ms)  "
+         f"drops={stats['drop_events']} ({stats['dropped_bytes'] * 1000 // BYTES_PER_SEC}ms)  "
          f"silence={stats['total_silence_ms']}ms  gaps={stats['gap_events']}")
