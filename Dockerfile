@@ -24,10 +24,16 @@ RUN apt-get update && \
         python3-numpy && \
     apt-get clean
 
-ARG SNAPCLIENT_VERSION="0.31.0"
-RUN export DOWNLOAD_URL="https://github.com/badaix/snapcast/releases/download/v${SNAPCLIENT_VERSION}/snapclient_${SNAPCLIENT_VERSION}-1_amd64_bookworm_with-pulse.deb" && wget "${DOWNLOAD_URL}" -O 'snapclient.deb' && \
-    apt install -y ./snapclient.deb && \
-    rm snapclient.deb
+# Pick the package matching the base image's Debian release and CPU architecture
+ARG SNAPCLIENT_VERSION="0.35.0"
+RUN . /etc/os-release && \
+    export DOWNLOAD_URL="https://github.com/snapcast/snapcast/releases/download/v${SNAPCLIENT_VERSION}/snapclient_${SNAPCLIENT_VERSION}-1_$(dpkg --print-architecture)_${VERSION_CODENAME}_with-pulse.deb" && \
+    echo "Downloading ${DOWNLOAD_URL}" && \
+    wget "${DOWNLOAD_URL}" -O 'snapclient.deb' && \
+    apt-get update && \
+    apt-get install -y ./snapclient.deb && \
+    rm snapclient.deb && \
+    apt-get clean
 
 COPY waveinput/ /lms/Plugins/WaveInput/
 
