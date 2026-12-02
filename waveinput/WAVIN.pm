@@ -10,6 +10,7 @@ use Slim::Utils::Misc;
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
 use Slim::Utils::Network;
+use File::Basename;
 use File::Spec;
 use File::Which;
 use IO::Handle;
@@ -33,11 +34,50 @@ my $imageproxy_registered = 0;
 
 sub isRemote { 1 }
 
+# rtrelay.py is configured through environment variables, which the pipeline
+# inherits when LMS starts it. Precedence: plugin setting > container
+# environment > rtrelay default. Remember the container values so clearing a
+# setting falls back to them.
+my %rtrelayEnv = (
+	buffer_ms    => 'RTRELAY_PREROLL_MS',
+	max_rate_ppm => 'RTRELAY_MAX_RATE_PPM',
+);
+my %containerEnv = map { $_ => $ENV{$_} } values %rtrelayEnv;
+
+# Next to server.log (honours --logdir), so it ends up on the config volume
+$ENV{RTRELAY_LOG}   ||= File::Spec->catfile( File::Basename::dirname( Slim::Utils::Log::serverLogFile() ), 'rtrelay.log' );
+$ENV{RTRELAY_STATE} ||= File::Spec->catfile( $cachedir, 'rtrelay.state' );
+
+sub _applyRtrelaySettings {
+	for my $pref ( keys %rtrelayEnv ) {
+		my $var   = $rtrelayEnv{$pref};
+		my $value = $prefs->get($pref);
+		if ( defined $value && $value ne '' ) {
+			$ENV{$var} = $value;
+		}
+		elsif ( defined $containerEnv{$var} ) {
+			$ENV{$var} = $containerEnv{$var};
+		}
+		else {
+			delete $ENV{$var};
+		}
+	}
+}
+
+sub bufferMs {
+	my $ms = $ENV{RTRELAY_PREROLL_MS};
+	return ( defined $ms && $ms =~ /^\d+$/ ) ? $ms : 500;
+}
+
 # KB the player buffers before it starts. Sent as a single byte in the strm
 # frame, so values above 255 wrap around (400 would become 144).
-# Keep it below rtrelay's pre-roll (PREROLL_MS = 500 ms ≈ 86 KB) so playback
+# Kept below the size of rtrelay's pre-roll (176.4 KB per second) so playback
 # starts on the pre-roll instead of waiting for additional live audio.
-sub bufferThreshold { 80 }
+sub bufferThreshold {
+	_applyRtrelaySettings();
+	my $kb = int( bufferMs() * 176.4 / 1024 * 0.9 );
+	return $kb < 10 ? 10 : $kb > 255 ? 255 : $kb;
+}
 
 sub new {
 
@@ -57,6 +97,9 @@ sub new {
 
 	my $command = Slim::Player::TranscodingHelper::tokenizeConvertCommand2( $transcoder, $restoredurl, $url, 1, $quality );
 	$log->debug("WaveInput command =\'$command\'");
+
+	_applyRtrelaySettings();
+	$log->info( "rtrelay: " . join( '  ', map { "$_=" . ( $ENV{$_} // 'default' ) } sort values %rtrelayEnv ) );
 
 	my $self = $class->SUPER::new(undef, $command);
 

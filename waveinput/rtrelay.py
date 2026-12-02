@@ -24,20 +24,39 @@ This script keeps that cushion stable:
      the wall clock.
 
   3. Gentle clock-drift correction: produced audio (sent + locally buffered)
-     is compared to the wall clock. A P-controller adjusts the resampling
-     ratio by at most MAX_RATE_ADJUST (0.2 % ≈ 3.5 cent, inaudible). The
-     resampler is phase-continuous across blocks and bit-exact at ratio 1.0,
-     so it does not produce block-boundary artefacts.
+     is compared to the wall clock. A PI-controller adjusts the resampling
+     ratio by at most MAX_RATE_ADJUST (0.3 % ≈ 5 cent, inaudible). The
+     integral part learns the constant clock difference, so the cushion stays
+     at PREROLL_MS instead of being shifted by it. The learned value is saved
+     to STATE_FILE and reused on the next start. The resampler is
+     phase-continuous across blocks and bit-exact at ratio 1.0, so it does not
+     produce block-boundary artefacts.
 
-Log file: /tmp/rtrelay.log (override with RTRELAY_LOG)
+Configuration (environment variables, set by WAVIN.pm from the plugin
+settings or taken from the container environment):
+
+  RTRELAY_PREROLL_MS            cushion in ms                     (default 500)
+  RTRELAY_GAP_SILENCE_AFTER_MS  fill input gaps after this long   (default 60 % of pre-roll)
+  RTRELAY_MAX_RATE_PPM          max. drift correction in ppm      (default 3000)
+  RTRELAY_LOG                   log file                          (default /tmp/rtrelay.log)
+  RTRELAY_STATE                 learned clock drift               (default /tmp/rtrelay.state)
 """
 
 import os
 import sys
+import json
 import time
 import threading
 import logging
+import logging.handlers
 import numpy as np
+
+
+def env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(os.environ.get(name, "").strip())))
+    except ValueError:
+        return default
 
 # ---------------------------------------------------------------------------
 # Config
@@ -48,22 +67,26 @@ BYTES_PER_SAMPLE = 2                                    # s16le
 BYTES_PER_FRAME  = CHANNELS * BYTES_PER_SAMPLE          # 4
 BYTES_PER_SEC    = SAMPLE_RATE * BYTES_PER_FRAME        # 176400
 
-PREROLL_MS           = 500      # silence cushion written before the live audio
-GAP_SILENCE_AFTER_MS = 300      # only fill input gaps with silence after this long (< PREROLL_MS)
+PREROLL_MS           = env_int("RTRELAY_PREROLL_MS", 500, 0, 10000)
+GAP_SILENCE_AFTER_MS = env_int("RTRELAY_GAP_SILENCE_AFTER_MS", max(100, PREROLL_MS * 6 // 10), 50, 10000)
 
 MAX_BUFFER_MS    = 2000         # local buffer cap (only reached if LMS stops reading)
 MAX_BUFFER       = BYTES_PER_SEC * MAX_BUFFER_MS // 1000
 MAX_TAKE_FRAMES  = SAMPLE_RATE // 10                    # process at most 100 ms per write
 READ_SIZE        = 65536
 
-# P-controller for clock drift correction
-Kp               = 0.005        # 1 s error -> 0.5 % (clamped), time constant ~200 s
-MAX_RATE_ADJUST  = 0.002        # clamp to ±0.2 %
+# PI-controller for clock drift correction
+Kp               = 0.01         # 100 ms error -> 0.1 %, time constant ~100 s
+Ki               = 4e-5         # integral gain (damping ~0.8)
+MAX_RATE_ADJUST  = env_int("RTRELAY_MAX_RATE_PPM", 3000, 0, 20000) / 1e6
 
 LOG_INTERVAL_S   = 10
+STATE_SAVE_S     = 60           # save learned drift every minute ...
+STATE_MIN_RUN_S  = 300          # ... once the stream has run long enough to trust it
 STALL_WARN_MS    = 200
 GAP_LOG_MS       = 100
-LOG_FILE         = os.environ.get("RTRELAY_LOG", "/tmp/rtrelay.log")
+LOG_FILE         = os.environ.get("RTRELAY_LOG") or "/tmp/rtrelay.log"
+STATE_FILE       = os.environ.get("RTRELAY_STATE") or "/tmp/rtrelay.state"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -72,9 +95,33 @@ log = logging.getLogger("rtrelay")
 log.setLevel(logging.DEBUG)
 fmt = logging.Formatter("%(asctime)s %(levelname)-5s %(message)s",
                         datefmt="%Y-%m-%d %H:%M:%S")
-for handler in (logging.FileHandler(LOG_FILE), logging.StreamHandler(sys.stderr)):
+for handler in (logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=5_000_000, backupCount=1),
+                logging.StreamHandler(sys.stderr)):
     handler.setFormatter(fmt)
     log.addHandler(handler)
+
+
+# ---------------------------------------------------------------------------
+# Learned clock drift — persisted between streams
+# ---------------------------------------------------------------------------
+def load_drift_rate() -> float:
+    try:
+        with open(STATE_FILE) as f:
+            rate = float(json.load(f)["rate_ppm"]) / 1e6
+        return max(-MAX_RATE_ADJUST, min(MAX_RATE_ADJUST, rate))
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+
+
+def save_drift_rate(rate: float) -> None:
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"rate_ppm": round(rate * 1e6, 1),
+                       "updated": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+        os.replace(tmp, STATE_FILE)
+    except OSError as e:
+        log.warning(f"STATE could not save {STATE_FILE}: {e}")
 
 # ---------------------------------------------------------------------------
 # Shared state
@@ -198,18 +245,23 @@ def write_silence(frames: int) -> None:
 # Main
 # ---------------------------------------------------------------------------
 threading.Thread(target=drain_input, daemon=True, name="drain").start()
-log.info(f"rtrelay started  PREROLL={PREROLL_MS}ms  GAP_SILENCE_AFTER={GAP_SILENCE_AFTER_MS}ms  "
-         f"Kp={Kp}  MAX_RATE=±{MAX_RATE_ADJUST*100:.2f}%  MAX_BUFFER={MAX_BUFFER_MS}ms  "
-         f"log={LOG_FILE}")
 
 resampler       = Resampler()
 produced_frames = 0      # real audio (after resampling) + gap silence, since first input
 offset_s        = 0.0    # drift reference offset (changed on re-anchor)
+i_term          = load_drift_rate()   # integral part = learned clock drift correction
 gap_start       = None
-last_stats      = time.monotonic()
+start_time      = time.monotonic()
+last_stats      = start_time
+last_save       = start_time
+last_ctrl       = None   # time of the last controller update
 rate_sum        = 0.0    # sum(rate_adjust * frames) for the stats interval
 rate_frames     = 0
 err_s           = 0.0
+
+log.info(f"rtrelay started  PREROLL={PREROLL_MS}ms  GAP_SILENCE_AFTER={GAP_SILENCE_AFTER_MS}ms  "
+         f"MAX_RATE=±{MAX_RATE_ADJUST*1e6:.0f}ppm  learned_drift={i_term*1e6:+.0f}ppm  "
+         f"log={LOG_FILE}  state={STATE_FILE}")
 
 try:
     write_silence(SAMPLE_RATE * PREROLL_MS // 1000)
@@ -249,8 +301,12 @@ try:
                     log.info(f"GAP    input resumed after {gap_ms:.0f}ms")
                 gap_start = None
 
-            # ---- P-controller drift correction ----
-            rate_adjust = max(-MAX_RATE_ADJUST, min(MAX_RATE_ADJUST, -err_s * Kp))
+            # ---- PI-controller drift correction ----
+            # Integrate only while audio flows, so gaps do not wind up the integral.
+            dt = min(now - last_ctrl, 0.1) if last_ctrl is not None else 0.0
+            last_ctrl   = now
+            i_term      = max(-MAX_RATE_ADJUST, min(MAX_RATE_ADJUST, i_term - Ki * err_s * dt))
+            rate_adjust = max(-MAX_RATE_ADJUST, min(MAX_RATE_ADJUST, i_term - Kp * err_s))
             chunk       = resampler.process(data, rate_adjust)
             frames_out  = len(chunk) // BYTES_PER_FRAME
 
@@ -269,6 +325,7 @@ try:
             # ---- No input: rely on the pre-roll cushion, fill with silence only for long gaps ----
             if gap_start is None:
                 gap_start = now
+            last_ctrl = None
             if (now - gap_start) * 1000 >= GAP_SILENCE_AFTER_MS and err_s < 0:
                 frames = int(-err_s * SAMPLE_RATE)
                 if frames > 0:
@@ -286,6 +343,7 @@ try:
             gap_ms     = (now - gap_start) * 1000 if gap_start else 0
             gap_status = f"  *** IN GAP {gap_ms:.0f}ms ***" if gap_ms >= GAP_LOG_MS else ""
             log.info(f"STATS drift={err_s*1000:+.0f}ms  rate={avg_ppm:+.0f}ppm  "
+                     f"learned={i_term*1e6:+.0f}ppm  "
                      f"local_buf={buf_frames*1000//SAMPLE_RATE}ms  peak_buf={peak_buf}ms  "
                      f"gaps={stats['gap_events']}  silence={stats['total_silence_ms']}ms  "
                      f"stalls={stats['total_stalls']}  "
@@ -295,9 +353,15 @@ try:
             rate_frames = 0
             last_stats  = now
 
+        if now - last_save >= STATE_SAVE_S and now - start_time >= STATE_MIN_RUN_S:
+            save_drift_rate(i_term)
+            last_save = now
+
 except (BrokenPipeError, KeyboardInterrupt):
     pass
 
-log.info(f"rtrelay stopped  stalls={stats['total_stalls']}  "
+if time.monotonic() - start_time >= STATE_MIN_RUN_S:
+    save_drift_rate(i_term)
+log.info(f"rtrelay stopped  learned_drift={i_term*1e6:+.0f}ppm  stalls={stats['total_stalls']}  "
          f"drops={stats['drop_events']} ({stats['total_dropped_ms']}ms)  "
          f"silence={stats['total_silence_ms']}ms  gaps={stats['gap_events']}")

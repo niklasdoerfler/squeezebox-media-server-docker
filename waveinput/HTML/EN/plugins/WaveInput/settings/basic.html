@@ -5,6 +5,15 @@
 		[% IF prefs.pausestop == 1%] checked="checked" [% END %] value="1"
 	    />
 	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_WAVEINPUT_BUFFER" desc="PLUGIN_WAVEINPUT_BUFFER_DESC" %]
+	    <input type="text" class="stdedit" name="pref_buffer_ms" id="buffer_ms"
+		value="[% prefs.pref_buffer_ms | html %]" size="6" placeholder="500" /> ms
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_WAVEINPUT_MAXRATE" desc="PLUGIN_WAVEINPUT_MAXRATE_DESC" %]
+	    <input type="text" class="stdedit" name="pref_max_rate_ppm" id="max_rate_ppm"
+		value="[% prefs.pref_max_rate_ppm | html %]" size="6" placeholder="3000" /> ppm
+	[% END %]
   [% END %]
 [% PROCESS settings/footer.html %]
-

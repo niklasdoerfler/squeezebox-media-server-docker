@@ -12,5 +12,21 @@ WAVIN
 PLUGIN_WAVEINPUT_PAUSESTOP
 	EN	Pause button stops playing PC audio. 
 	
+PLUGIN_WAVEINPUT_BUFFER
+	EN	Buffer
+	DE	Puffer
+
+PLUGIN_WAVEINPUT_BUFFER_DESC
+	EN	Audio cushion held by the players, in milliseconds. Larger values survive longer hiccups without a rebuffer, but delay playback by the same amount. Leave empty to use the container variable RTRELAY_PREROLL_MS, or 500 ms. Takes effect when playback is started again.
+	DE	Audio-Puffer, den die Player vorhalten, in Millisekunden. Größere Werte überbrücken längere Hänger ohne Rebuffer, verzögern die Wiedergabe aber um genau diese Zeit. Leer lassen, um die Container-Variable RTRELAY_PREROLL_MS bzw. 500 ms zu verwenden. Wirkt beim nächsten Start der Wiedergabe.
+
+PLUGIN_WAVEINPUT_MAXRATE
+	EN	Maximum drift correction
+	DE	Maximale Drift-Korrektur
+
+PLUGIN_WAVEINPUT_MAXRATE_DESC
+	EN	How far the playback speed may be adjusted to compensate for clock differences, in ppm (1000 ppm = 0.1 %). 3000 ppm is inaudible. Leave empty to use RTRELAY_MAX_RATE_PPM, or 3000. Takes effect when playback is started again.
+	DE	Wie stark die Wiedergabegeschwindigkeit zum Ausgleich von Taktunterschieden angepasst werden darf, in ppm (1000 ppm = 0,1 %). 3000 ppm sind unhörbar. Leer lassen, um RTRELAY_MAX_RATE_PPM bzw. 3000 zu verwenden. Wirkt beim nächsten Start der Wiedergabe.
+
 PLUGIN_WAVEINPUT_PAUSESTOP_DESC
 	EN	If Enabled - Pause will stop playing of PC audio. On some systems if the PC audio stream is only paused - buffer fill up and error messages mnay be generated from application such as arecord or ecasound..

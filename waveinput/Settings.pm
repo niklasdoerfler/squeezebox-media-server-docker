@@ -66,7 +66,7 @@ sub page {
 
 sub prefs {
 	$log->debug("Prefs called");
-	return ($prefs, qw( pausestop ));
+	return ($prefs, qw( buffer_ms max_rate_ppm ));
 }
 
 sub handler {
@@ -76,7 +76,19 @@ sub handler {
 	if ($params->{'saveSettings'}) {
 		$prefs->set('pausestop', $params->{'pausestop'});
 	}
+	$params->{'prefs'}->{'pausestop'} = $prefs->get('pausestop');
+
 	return $class->SUPER::handler( $client, $params );
+}
+
+# Empty means "use the container environment or the rtrelay default"
+sub _intOrEmpty {
+	my ($low, $high) = @_;
+	return sub {
+		my ($pref, $new) = @_;
+		return 1 if !defined $new || $new eq '';
+		return $new =~ /^\d+$/ && $new >= $low && $new <= $high;
+	};
 }
 
 sub setDefaults {
@@ -94,6 +106,8 @@ sub init {
 	my $self = shift;
 	$log->debug("Initializing settings");
 	setDefaults(0);
+	$prefs->setValidate({ validator => _intOrEmpty(0, 10000) }, 'buffer_ms');
+	$prefs->setValidate({ validator => _intOrEmpty(0, 20000) }, 'max_rate_ppm');
 }
 
 1;
