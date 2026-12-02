@@ -33,7 +33,11 @@ my $imageproxy_registered = 0;
 
 sub isRemote { 1 }
 
-sub bufferThreshold { 400 }
+# KB the player buffers before it starts. Sent as a single byte in the strm
+# frame, so values above 255 wrap around (400 would become 144).
+# Keep it below rtrelay's pre-roll (PREROLL_MS = 500 ms ≈ 86 KB) so playback
+# starts on the pre-roll instead of waiting for additional live audio.
+sub bufferThreshold { 80 }
 
 sub new {
 
