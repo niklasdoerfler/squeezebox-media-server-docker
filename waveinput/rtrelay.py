@@ -75,6 +75,10 @@ GAP_SILENCE_AFTER_MS = env_int("RTRELAY_GAP_SILENCE_AFTER_MS", max(100, PREROLL_
 # The extra 500 ms keep normal back-pressure from LMS clear of the cap.
 MAX_BUFFER_MS    = max(PREROLL_MS + 500, 1000)
 DROP_LOG_QUIET_S = 1.0          # a drop episode ends after this long without drops
+
+STARTUP_WAIT_S         = 2.0    # wait this long for parec's first data before the pre-roll
+STARTUP_SETTLE_S       = 0.3    # then collect the start-up burst for this long
+STARTUP_BACKLOG_MIN_MS = 20     # discard the backlog only if it is at least this large
 MAX_BUFFER       = BYTES_PER_SEC * MAX_BUFFER_MS // 1000
 MAX_TAKE_FRAMES  = SAMPLE_RATE // 10                    # process at most 100 ms per write
 READ_SIZE        = 65536
@@ -282,6 +286,26 @@ log.info(f"rtrelay started  PREROLL={PREROLL_MS}ms  GAP_SILENCE_AFTER={GAP_SILEN
          f"MAX_BUFFER={MAX_BUFFER_MS}ms  log={LOG_FILE}  state={STATE_FILE}")
 
 try:
+    # ---- Discard the start-up backlog ----
+    # parec starts together with this script and fills the pipe while Python
+    # and numpy are still loading. That audio arrives in one burst, is already
+    # late, and would otherwise add its age to the latency and look like clock
+    # drift to the controller. Keep only what is not older than real time.
+    with cond:
+        cond.wait_for(lambda: shared["first_data_time"] is not None or eof.is_set(),
+                      timeout=STARTUP_WAIT_S)
+    if shared["first_data_time"] is not None:
+        time.sleep(STARTUP_SETTLE_S)
+        with cond:
+            elapsed = time.monotonic() - shared["first_data_time"]
+            excess  = len(buf) - int(elapsed * SAMPLE_RATE) * BYTES_PER_FRAME
+            excess -= excess % BYTES_PER_FRAME
+            if excess * 1000 // BYTES_PER_SEC >= STARTUP_BACKLOG_MIN_MS:
+                del buf[:excess]
+                stats["max_buffer_ms"] = len(buf) * 1000 // BYTES_PER_SEC
+                log.info(f"START  discarded {excess * 1000 // BYTES_PER_SEC}ms of backlog "
+                         f"queued while starting up")
+
     write_silence(SAMPLE_RATE * PREROLL_MS // 1000)
 
     while True:
@@ -384,3 +408,8 @@ if time.monotonic() - start_time >= STATE_MIN_RUN_S:
 log.info(f"rtrelay stopped  learned_drift={i_term*1e6:+.0f}ppm  stalls={stats['total_stalls']}  "
          f"drops={stats['drop_events']} ({stats['dropped_bytes'] * 1000 // BYTES_PER_SEC}ms)  "
          f"silence={stats['total_silence_ms']}ms  gaps={stats['gap_events']}")
+logging.shutdown()
+# Skip interpreter finalization: the drain thread may still block in a read on
+# stdin, and flushing stdout to a closed pipe would raise again. Every write
+# has already been flushed.
+os._exit(0)
